@@ -32,7 +32,7 @@ export type { Side };
 
 const EPS = 0.01;
 
-interface Rect {
+export interface Rect {
   x: number;
   y: number;
   w: number;
@@ -57,6 +57,98 @@ const isSelf = (o: GraphNode, node: GraphNode) =>
   o === node || o.id === node.id;
 
 /**
+ * Visit every index pair (i < j) whose rects come within `pad` of each other
+ * on both axes; `visit` may return true to stop. A sweep along the longer axis
+ * of the layout, so spread-out nodes cost ~n log n instead of n². It may visit
+ * a few pairs that are slightly further apart, never misses one, and visits in
+ * NO particular order: callers apply their exact test and sort if they care.
+ */
+export function forEachNearPair(
+  rects: readonly Rect[],
+  pad: number,
+  visit: (i: number, j: number) => boolean | void,
+): void {
+  const n = rects.length;
+  let sweepable = pad >= 0 && Number.isFinite(pad);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const r of rects) {
+    // a NaN coordinate has no place in the sort, and an inverted rect ends
+    // before it starts: the sweep could miss their pairs
+    if (!(r.w >= 0 && r.h >= 0 && Number.isFinite(r.x + r.w + r.y + r.h)))
+      sweepable = false;
+    minX = Math.min(minX, r.x);
+    maxX = Math.max(maxX, r.x);
+    minY = Math.min(minY, r.y);
+    maxY = Math.max(maxY, r.y);
+  }
+  if (!sweepable) {
+    for (let i = 0; i < n; i++)
+      for (let j = i + 1; j < n; j++) if (visit(i, j)) return;
+    return;
+  }
+  const alongY = maxY - minY > maxX - minX; // a tall stack sweeps downwards
+  const lo = rects.map((r) => (alongY ? r.y : r.x));
+  const hi = rects.map((r) => (alongY ? r.y + r.h : r.x + r.w));
+  const crossLo = rects.map((r) => (alongY ? r.x : r.y));
+  const crossHi = rects.map((r) => (alongY ? r.x + r.w : r.y + r.h));
+  const order = rects.map((_, i) => i).sort((p, q) => lo[p]! - lo[q]!);
+  const active: number[] = []; // rects the sweep line has not passed yet
+  for (const i of order) {
+    const reach = lo[i]! - pad;
+    const from = crossLo[i]! - pad;
+    const to = crossHi[i]! + pad;
+    let kept = 0;
+    for (let a = 0; a < active.length; a++) {
+      const j = active[a]!;
+      if (hi[j]! < reach) continue; // behind the line for good
+      active[kept++] = j;
+      if (crossLo[j]! > to || crossHi[j]! < from) continue;
+      if (i < j ? visit(i, j) : visit(j, i)) return;
+    }
+    active.length = kept;
+    active.push(i);
+  }
+}
+
+/**
+ * Push a w×h rect at (x, y) out of whatever `firstHit` reports, along the axis
+ * of least penetration, until it is clear (bounded iterations).
+ */
+function pushOut(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  firstHit: (x: number, y: number) => Rect | null,
+): { x: number; y: number; contact: { rect: Rect; axis: "h" | "v" } | null } {
+  let contact: { rect: Rect; axis: "h" | "v" } | null = null;
+  for (let iter = 0; iter < 8; iter++) {
+    const hit = firstHit(x, y);
+    if (!hit) break;
+    const penX = Math.min(x + w, hit.x + hit.w) - Math.max(x, hit.x);
+    const penY = Math.min(y + h, hit.y + hit.h) - Math.max(y, hit.y);
+    if (penX < penY) {
+      // push horizontally to flush contact (side-by-side)
+      x += x + w / 2 <= hit.x + hit.w / 2 ? -penX : penX;
+      contact = { rect: hit, axis: "h" };
+    } else {
+      // push vertically to flush contact (stacked)
+      y += y + h / 2 <= hit.y + hit.h / 2 ? -penY : penY;
+      contact = { rect: hit, axis: "v" };
+    }
+  }
+  return { x, y, contact };
+}
+
+/** does a w×h rect at (x, y) cover part of `r` (more than flush contact)? */
+const penetrates = (x: number, y: number, w: number, h: number, r: Rect) =>
+  Math.min(x + w, r.x + r.w) - Math.max(x, r.x) > EPS &&
+  Math.min(y + h, r.y + r.h) - Math.max(y, r.y) > EPS;
+
+/**
  * Resolve overlaps for a node being dragged to (x, y): push it out along the
  * axis of least penetration until it sits flush against whatever it hit.
  * Contact beats grid snap — one-cell-one-thing is the invariant.
@@ -76,33 +168,16 @@ export function resolveOverlap(
   const h = nodeHeight(node);
   const alignSnap = opts?.alignSnap ?? 0;
   const rtl = opts?.direction === "rtl";
-  let contact: { rect: Rect; axis: "h" | "v" } | null = null;
-
-  for (let iter = 0; iter < 8; iter++) {
-    let hit: Rect | null = null;
+  const pushed = pushOut(x, y, w, h, (px, py) => {
     for (const o of others) {
       if (isSelf(o, node)) continue;
       const r = rectOf(o);
-      const penX = Math.min(x + w, r.x + r.w) - Math.max(x, r.x);
-      const penY = Math.min(y + h, r.y + r.h) - Math.max(y, r.y);
-      if (penX > EPS && penY > EPS) {
-        hit = r;
-        break;
-      }
+      if (penetrates(px, py, w, h, r)) return r;
     }
-    if (!hit) break;
-    const penX = Math.min(x + w, hit.x + hit.w) - Math.max(x, hit.x);
-    const penY = Math.min(y + h, hit.y + hit.h) - Math.max(y, hit.y);
-    if (penX < penY) {
-      // push horizontally to flush contact (side-by-side)
-      x += x + w / 2 <= hit.x + hit.w / 2 ? -penX : penX;
-      contact = { rect: hit, axis: "h" };
-    } else {
-      // push vertically to flush contact (stacked)
-      y += y + h / 2 <= hit.y + hit.h / 2 ? -penY : penY;
-      contact = { rect: hit, axis: "v" };
-    }
-  }
+    return null;
+  });
+  ({ x, y } = pushed);
+  const { contact } = pushed;
 
   // snap-align rule: snapped nodes read better aligned at their start point —
   // horizontal snap aligns tops; vertical snap aligns the reading edge
@@ -117,6 +192,40 @@ export function resolveOverlap(
     }
   }
   return { x, y };
+}
+
+/**
+ * 一格一物 for a whole arrangement: resolveOverlap for every node in turn
+ * against all the others, up to 3 passes. Moves `nodes` IN PLACE (hand it
+ * clones). `related` pairs — a container and what it contains — may overlap.
+ */
+export function packOverlaps(
+  nodes: GraphNode[],
+  related: (a: string, b: string) => boolean,
+): void {
+  const rects = nodes.map(rectOf);
+  for (let pass = 0; pass < 3; pass++) {
+    let moved = false;
+    for (let i = 0; i < nodes.length; i++) {
+      const c = nodes[i]!;
+      const own = rects[i]!;
+      const r = pushOut(own.x, own.y, own.w, own.h, (px, py) => {
+        for (let j = 0; j < rects.length; j++) {
+          // geometry first: hardly any pair gets as far as the id checks
+          if (!penetrates(px, py, own.w, own.h, rects[j]!)) continue;
+          const o = nodes[j]!;
+          if (!isSelf(o, c) && !related(c.id, o.id)) return rects[j]!;
+        }
+        return null;
+      });
+      if (r.x !== c.x || r.y !== c.y) {
+        own.x = c.x = r.x;
+        own.y = c.y = r.y;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
 }
 
 /**
@@ -174,29 +283,32 @@ export interface FlushSegment {
  */
 export function flushSegments(nodes: GraphNode[]): FlushSegment[] {
   const out: FlushSegment[] = [];
-  for (let i = 0; i < nodes.length; i++) {
-    for (let j = i + 1; j < nodes.length; j++) {
-      const a = nodes[i]!;
-      const b = nodes[j]!;
-      const ra = rectOf(a);
-      const rb = rectOf(b);
-      // vertical contact: a.right == b.left or b.right == a.left
-      for (const [l, r] of [
-        [ra, rb],
-        [rb, ra],
-      ] as const) {
-        if (Math.abs(l.x + l.w - r.x) < EPS) {
-          const from = Math.max(l.y, r.y);
-          const to = Math.min(l.y + l.h, r.y + r.h);
-          if (to - from > EPS)
-            out.push({ a, b, axis: "v", at: r.x, from, to });
-        }
-        if (Math.abs(l.y + l.h - r.y) < EPS) {
-          const from = Math.max(l.x, r.x);
-          const to = Math.min(l.x + l.w, r.x + r.w);
-          if (to - from > EPS)
-            out.push({ a, b, axis: "h", at: r.y, from, to });
-        }
+  const rects = nodes.map(rectOf);
+  const pairs: [number, number][] = [];
+  forEachNearPair(rects, EPS, (i, j) => void pairs.push([i, j]));
+  // node order: snapConnections hands out ports first come, first served
+  pairs.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+  for (const [i, j] of pairs) {
+    const a = nodes[i]!;
+    const b = nodes[j]!;
+    const ra = rects[i]!;
+    const rb = rects[j]!;
+    // vertical contact: a.right == b.left or b.right == a.left
+    for (const [l, r] of [
+      [ra, rb],
+      [rb, ra],
+    ] as const) {
+      if (Math.abs(l.x + l.w - r.x) < EPS) {
+        const from = Math.max(l.y, r.y);
+        const to = Math.min(l.y + l.h, r.y + r.h);
+        if (to - from > EPS)
+          out.push({ a, b, axis: "v", at: r.x, from, to });
+      }
+      if (Math.abs(l.y + l.h - r.y) < EPS) {
+        const from = Math.max(l.x, r.x);
+        const to = Math.min(l.x + l.w, r.x + r.w);
+        if (to - from > EPS)
+          out.push({ a, b, axis: "h", at: r.y, from, to });
       }
     }
   }
@@ -311,6 +423,24 @@ export function computePortLayout(
   const cover = sideCoverage(segments);
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const layout = new Map<string, PortPlacement>();
+  // node -> port -> its wires, in graph order. Nested rather than one joined
+  // key, so ids containing the separator can never mix two ports up
+  type PortWires = Map<string, Map<string, Edge[]>>;
+  const wiresOf: Record<"in" | "out", PortWires> = {
+    in: new Map(),
+    out: new Map(),
+  };
+  const addWire = (index: PortWires, at: Edge["from"], e: Edge) => {
+    let ports = index.get(at.node);
+    if (!ports) index.set(at.node, (ports = new Map()));
+    const list = ports.get(at.port);
+    if (list) list.push(e);
+    else ports.set(at.port, [e]);
+  };
+  for (const e of graph.edges) {
+    addWire(wiresOf.out, e.from, e);
+    addWire(wiresOf.in, e.to, e);
+  }
 
   const coveredAt = (id: string, side: Side, v: number) =>
     (cover.get(id)?.[side] ?? []).some((c) => v >= c.from - EPS && v <= c.to + EPS);
@@ -318,13 +448,10 @@ export function computePortLayout(
   for (const n of nodes) {
     const home = { in: inSide(n), out: outSide(n) } as const;
     const place = (dir: "in" | "out", ports: GraphNode["inputs"]) => {
+      const nodeWires = wiresOf[dir].get(n.id);
       for (let i = 0; i < ports.length; i++) {
         const p = ports[i]!;
-        const wires = graph.edges.filter((e) =>
-          dir === "out"
-            ? e.from.node === n.id && e.from.port === p.id
-            : e.to.node === n.id && e.to.port === p.id,
-        );
+        const wires = nodeWires?.get(p.id) ?? [];
         const others = wires
           .map((e) => byId.get(dir === "out" ? e.to.node : e.from.node))
           .filter((o): o is GraphNode => !!o);

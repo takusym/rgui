@@ -172,7 +172,11 @@ export function tickLabel(t: number, step: number, tzOffset = 32400): string {
 /** rows grouped by lane in first-seen order: [{ lane, bars }] */
 export function groupRows(bars: GanttBar[]): { lane: string; bars: GanttBar[] }[] {
   const m = new Map<string, GanttBar[]>();
-  for (const b of bars) m.set(b.lane, [...(m.get(b.lane) ?? []), b]);
+  for (const b of bars) {
+    const lane = m.get(b.lane);
+    if (lane) lane.push(b);
+    else m.set(b.lane, [b]);
+  }
   return [...m].map(([lane, bs]) => ({ lane, bars: bs }));
 }
 
@@ -288,7 +292,9 @@ export function treeOrder<T extends GanttBar>(rows: T[]): { bar: T; depth: numbe
         break;
       }
     }
-    kids.set(p, [...(kids.get(p) ?? []), r]);
+    const siblings = kids.get(p);
+    if (siblings) siblings.push(r);
+    else kids.set(p, [r]);
   }
   const out: { bar: T; depth: number }[] = [],
     seen = new Set<T>();
