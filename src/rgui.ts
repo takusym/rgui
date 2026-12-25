@@ -67,6 +67,8 @@ import {
   flushComponents,
   flushPairKeys,
   flushSegments,
+  forEachNearPair,
+  packOverlaps,
   resolveOverlap,
   snapConnections,
 } from "./core/pack.js";
@@ -512,22 +514,23 @@ export function createRgui(
       // contact — 辺界消融 then fuses them and snapped-priority merges them.
       // Rendering only; base positions stay untouched.
       let overlapping = false;
-      outer: for (let i = 0; i < graph.nodes.length; i++) {
-        for (let j = i + 1; j < graph.nodes.length; j++) {
-          const a = graph.nodes[i]!;
-          const b = graph.nodes[j]!;
-          if (related(a.id, b.id)) continue;
-          if (
-            a.x < b.x + b.w &&
-            a.x + a.w > b.x &&
-            a.y < b.y + nodeHeight(b) &&
-            a.y + nodeHeight(a) > b.y
-          ) {
-            overlapping = true;
-            break outer;
-          }
-        }
-      }
+      const rects = graph.nodes.map((n) => ({
+        x: n.x,
+        y: n.y,
+        w: n.w,
+        h: nodeHeight(n),
+      }));
+      forEachNearPair(rects, 0, (i, j) => {
+        const a = rects[i]!;
+        const b = rects[j]!;
+        overlapping =
+          a.x < b.x + b.w &&
+          a.x + a.w > b.x &&
+          a.y < b.y + b.h &&
+          a.y + a.h > b.y &&
+          !related(graph.nodes[i]!.id, graph.nodes[j]!.id);
+        return overlapping;
+      });
       if (!overlapping) return graph;
       displayNodes = new Map();
       const nodes = graph.nodes.map((n) => {
@@ -535,24 +538,7 @@ export function createRgui(
         displayNodes.set(n.id, clone);
         return clone;
       });
-      for (let pass = 0; pass < 3; pass++) {
-        let moved = false;
-        for (const c of nodes) {
-          const r = resolveOverlap(
-            c,
-            c.x,
-            c.y,
-            nodes.filter((o) => !related(c.id, o.id)),
-            { alignSnap: 0, direction: rule.direction },
-          );
-          if (r.x !== c.x || r.y !== c.y) {
-            c.x = r.x;
-            c.y = r.y;
-            moved = true;
-          }
-        }
-        if (!moved) break;
-      }
+      packOverlaps(nodes, related);
       return { nodes, edges: graph.edges };
     }
     displayNodes = new Map();
@@ -575,24 +561,7 @@ export function createRgui(
     // (or heavy foreshortening) can land neighbors on the same lattice
     // site — push them out to flush contact, exactly like dragged nodes
     // (辺界消融 then fuses the contact; deeper zoom-out rg-merges)
-    for (let pass = 0; pass < 3; pass++) {
-      let moved = false;
-      for (const c of nodes) {
-        const r = resolveOverlap(
-          c,
-          c.x,
-          c.y,
-          nodes.filter((o) => !related(c.id, o.id)),
-          { alignSnap: 0, direction: rule.direction },
-        );
-        if (r.x !== c.x || r.y !== c.y) {
-          c.x = r.x;
-          c.y = r.y;
-          moved = true;
-        }
-      }
-      if (!moved) break;
-    }
+    packOverlaps(nodes, related);
     return { nodes, edges: graph.edges };
   }
   let dGraph: Graph = graph;

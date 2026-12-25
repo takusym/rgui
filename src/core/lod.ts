@@ -20,7 +20,7 @@ import {
   type GraphNode,
   type Port,
 } from "./graph.js";
-import { flushSegments } from "./pack.js";
+import { flushSegments, forEachNearPair } from "./pack.js";
 import { gridLevels, sizeLayerStep, snap, snapSizeRadix } from "./grid.js";
 import { DEFAULT_RULE, type RgRule } from "./rule.js";
 
@@ -208,9 +208,9 @@ export function buildRenderGraph(
     if (scope(seg.a.id) === scope(seg.b.id))
       stackRoot.set(findRoot(seg.a.id), findRoot(seg.b.id));
   const stacks = new Map<string, GraphNode[]>();
+  const inContact = new Set(segments.flatMap((s0) => [s0.a, s0.b]));
   for (const n of graph.nodes) {
-    if (!stackRoot.has(n.id) && !segments.some((s0) => s0.a === n || s0.b === n))
-      continue;
+    if (!stackRoot.has(n.id) && !inContact.has(n)) continue;
     const root = findRoot(n.id);
     let g = stacks.get(root);
     if (!g) stacks.set(root, (g = []));
@@ -241,10 +241,49 @@ export function buildRenderGraph(
   };
   const union = (a: string, b: string) => parent.set(find(a), find(b));
 
-  const connected = new Set<string>(); // "idA|idB" sorted
+  const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const connected = new Set<string>();
+  for (const e of graph.edges) connected.add(pairKey(e.from.node, e.to.node));
+
+  // wire counts and flow order depend on the graph alone, so they are worked
+  // out once, not on every cascade pass
+  const inDeg = new Map<string, number>();
+  const outDeg = new Map<string, number>();
   for (const e of graph.edges) {
-    const [a, b] = [e.from.node, e.to.node].sort();
-    connected.add(`${a}|${b}`);
+    outDeg.set(e.from.node, (outDeg.get(e.from.node) ?? 0) + 1);
+    inDeg.set(e.to.node, (inDeg.get(e.to.node) ?? 0) + 1);
+  }
+  const isMiddle = (id: string) =>
+    inDeg.get(id) === 1 && outDeg.get(id) === 1;
+
+  // FLOW ORDER: pseudo members sort topologically (Kahn over the edges),
+  // so titles and "A → B → C" summaries always read in data direction —
+  // never in node insertion order
+  const topoIndex = new Map<string, number>();
+  {
+    const indeg = new Map<string, number>();
+    for (const n of graph.nodes) indeg.set(n.id, 0);
+    for (const e of graph.edges)
+      indeg.set(e.to.node, (indeg.get(e.to.node) ?? 0) + 1);
+    const q = graph.nodes.filter((n) => !indeg.get(n.id)).map((n) => n.id);
+    const outgoing = new Map<string, Edge[]>();
+    for (const e of graph.edges) {
+      const list = outgoing.get(e.from.node);
+      if (list) list.push(e);
+      else outgoing.set(e.from.node, [e]);
+    }
+    let idx = 0;
+    // the queue grows while it is walked
+    for (const id of q) {
+      topoIndex.set(id, idx++);
+      for (const e of outgoing.get(id) ?? []) {
+        const d = (indeg.get(e.to.node) ?? 1) - 1;
+        indeg.set(e.to.node, d);
+        if (d === 0) q.push(e.to.node);
+      }
+    }
+    for (const n of graph.nodes)
+      if (!topoIndex.has(n.id)) topoIndex.set(n.id, idx++);
   }
 
   // CASCADING RG: if a merged block ends up overlapping other nodes or
@@ -303,14 +342,6 @@ export function buildRenderGraph(
   // out-degree 1) union unconditionally when unreadable — the chain's
   // endpoints stay as real nodes and the middle becomes one compact link:
   // A → [⋯ ×3] → E. Chain beats distance, like snap beats location.
-  const inDeg = new Map<string, number>();
-  const outDeg = new Map<string, number>();
-  for (const e of graph.edges) {
-    outDeg.set(e.from.node, (outDeg.get(e.from.node) ?? 0) + 1);
-    inDeg.set(e.to.node, (inDeg.get(e.to.node) ?? 0) + 1);
-  }
-  const isMiddle = (id: string) =>
-    inDeg.get(id) === 1 && outDeg.get(id) === 1;
   for (const e of graph.edges)
     if (
       isMiddle(e.from.node) &&
@@ -324,41 +355,32 @@ export function buildRenderGraph(
       union(e.from.node, e.to.node);
   // 2) then proximity/connection with their pixel budgets
   const elig = graph.nodes.filter((n) => eligible.has(n.id));
-  for (let i = 0; i < elig.length; i++) {
-    for (let j = i + 1; j < elig.length; j++) {
-      const a = elig[i]!;
-      const b = elig[j]!;
-      if (scope(a.id) !== scope(b.id)) continue; // merge within scope only
-      if (holdsLevel(a.id) || holdsLevel(b.id)) continue; // blocks hold their level
-      const wired = connected.has([a.id, b.id].sort().join("|"));
-      const budget = wired ? rule.clusterGapConnectedPx : rule.clusterGapPx;
-      if (rectGapView(a, b, px) < budget) union(a.id, b.id);
-    }
-  }
-
-  // FLOW ORDER: pseudo members sort topologically (Kahn over the edges),
-  // so titles and "A → B → C" summaries always read in data direction —
-  // never in node insertion order
-  const topoIndex = new Map<string, number>();
-  {
-    const indeg = new Map<string, number>();
-    for (const n of graph.nodes) indeg.set(n.id, 0);
-    for (const e of graph.edges)
-      indeg.set(e.to.node, (indeg.get(e.to.node) ?? 0) + 1);
-    const q = graph.nodes.filter((n) => !indeg.get(n.id)).map((n) => n.id);
-    let idx = 0;
-    while (q.length) {
-      const id = q.shift()!;
-      topoIndex.set(id, idx++);
-      for (const e of graph.edges) {
-        if (e.from.node !== id) continue;
-        const d = (indeg.get(e.to.node) ?? 1) - 1;
-        indeg.set(e.to.node, d);
-        if (d === 0) q.push(e.to.node);
-      }
-    }
-    for (const n of graph.nodes)
-      if (!topoIndex.has(n.id)) topoIndex.set(n.id, idx++);
+  // a block holding its level refuses to merge sideways
+  const loose = elig.filter((n) => !holdsLevel(n.id));
+  const mergeIfNear = (i: number, j: number) => {
+    const a = loose[i]!;
+    const b = loose[j]!;
+    if (scope(a.id) !== scope(b.id)) return; // merge within scope only
+    const gap = rectGapView(a, b, px);
+    if (gap >= rule.clusterGapPx && gap >= rule.clusterGapConnectedPx) return;
+    const wired = connected.has(pairKey(a.id, b.id));
+    const budget = wired ? rule.clusterGapConnectedPx : rule.clusterGapPx;
+    if (gap < budget) union(a.id, b.id);
+  };
+  if (xform) {
+    // foreshortened: screen nearness is no longer a world distance
+    for (let i = 0; i < loose.length; i++)
+      for (let j = i + 1; j < loose.length; j++) mergeIfNear(i, j);
+  } else {
+    // the hair on top keeps a rounded budget / k from cutting a pair off
+    const reach =
+      (Math.max(rule.clusterGapPx, rule.clusterGapConnectedPx) / k) *
+      (1 + 1e-9);
+    forEachNearPair(
+      loose.map((n) => ({ x: n.x, y: n.y, w: n.w, h: nodeHeight(n) })),
+      reach,
+      mergeIfNear,
+    );
   }
 
   // materialize clusters as pseudo-nodes (singletons become title chips)

@@ -167,6 +167,10 @@ export function drawGraph(
     else fanOut.set(k, [e]);
   }
 
+  // first one wins on a duplicated id, like the search it stands in for
+  const nodeById = new Map<string, GraphNode>();
+  for (const n of graph.nodes) if (!nodeById.has(n.id)) nodeById.set(n.id, n);
+
   // wires draw ON TOP of nodes: connections carry the meaning of the graph
   // and cost far fewer pixels than nodes — never hide them.
   // Exception (辺界消融): a wire between DIRECTLY touching nodes dissolves
@@ -188,7 +192,7 @@ export function drawGraph(
     const group = fanOut.get(fanKey(e.from) ?? "") ?? [e];
     const degree = group.length;
     // a lone wire carries the whole signal whatever the port's fanout says
-    const policy = degree > 1 ? sourceFanout(graph, e) : "broadcast";
+    const policy = degree > 1 ? sourceFanout(graph, e, nodeById) : "broadcast";
     // this wire's share of a split — per-edge weights, normalized over the group
     const share =
       policy === "split" ? edgeShare(group, e) : 1;
@@ -265,11 +269,15 @@ function fanKey(ref: EndpointRef): string | null {
  * The fan-out policy governing this wire's group. Read through `groupFanout` so
  * a graph-level override beats the port's default — the group owns the policy.
  */
-function sourceFanout(graph: Graph, e: RenderEdge): Fanout {
+function sourceFanout(
+  graph: Graph,
+  e: RenderEdge,
+  nodeById: ReadonlyMap<string, GraphNode>,
+): Fanout {
   if (e.from.at !== "node") return DEFAULT_SIGNAL.fanout;
   const p = e.from.node.outputs[e.from.index];
   if (!p) return DEFAULT_SIGNAL.fanout;
-  return groupFanout(graph, e.from.node.id, p.id);
+  return groupFanout(graph, e.from.node.id, p.id, nodeById);
 }
 
 /** this wire's normalized share of its split group (per-edge weights) */

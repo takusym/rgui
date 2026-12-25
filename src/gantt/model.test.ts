@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { MAX_SPP, tickStep, treeOrder, categorize, categoryOf, dur, fitView, paceOf, panBy, segmentsOf, stateOf, toT, toX, zoomAt } from "./model";
+import { MAX_SPP, tickStep, treeOrder, groupRows, categorize, categoryOf, dur, fitView, paceOf, panBy, segmentsOf, stateOf, toT, toX, zoomAt } from "./model";
 
 test("zoomAt keeps the time under the cursor", () => {
   const v = { t0: 1000, spp: 10 },
@@ -90,4 +90,24 @@ test("category identity preserves lanes containing spaces and custom row types",
       expect(metadata).toBeUndefined();
     } else expect(row.meta.owner).toBe("example");
   }
+});
+test("groupRows/treeOrder never re-copy a list per task", () => {
+  const n = 500;
+  const bars = Array.from({ length: n }, (_, i) => ({ id: `/p/${i}`, lane: "l", a: i, due: i + 1 }));
+  const iterate = Array.prototype[Symbol.iterator];
+  let elements = 0;
+  Array.prototype[Symbol.iterator] = function (this: unknown[]) {
+    elements += this.length;
+    return iterate.call(this);
+  } as typeof iterate;
+  let lanes, tree;
+  try {
+    lanes = groupRows(bars);
+    tree = treeOrder(bars);
+  } finally {
+    Array.prototype[Symbol.iterator] = iterate;
+  }
+  expect(elements).toBeLessThan(10 * n); // a copy per task reads ~n²/2 each
+  expect(lanes).toEqual([{ lane: "l", bars }]);
+  expect(tree.map((r) => r.bar)).toEqual(bars);
 });

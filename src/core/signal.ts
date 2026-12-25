@@ -84,7 +84,7 @@
  *   merge intensive    → `toLatests()`              (i.e. MergeRule "last")
  */
 import type { MergeRule } from "./aggregate.js";
-import type { Graph, Port, SignalKind } from "./graph.js";
+import type { Graph, GraphNode, Port, SignalKind } from "./graph.js";
 
 /**
  * FAN-IN: is addition meaningful when several sources converge?
@@ -279,17 +279,22 @@ export const fanoutKey = (nodeId: string, portId: string): string =>
  * GRAPH may override it per group, because the same audio-segment port feeds a
  * recorder (broadcast) in one graph and a worker pool (route) in another. That
  * is a topology decision, and topology belongs to the graph.
+ *
+ * Reading many groups in a row? Pass a `nodeById` index of graph.nodes to spare
+ * each call its search.
  */
 export function groupFanout(
   graph: Graph,
   nodeId: string,
   portId: string,
+  nodeById?: ReadonlyMap<string, GraphNode>,
 ): Fanout {
   const override = graph.fanout?.[fanoutKey(nodeId, portId)];
   if (override) return override;
-  const p = graph.nodes
-    .find((n) => n.id === nodeId)
-    ?.outputs.find((o) => o.id === portId);
+  const node = nodeById
+    ? nodeById.get(nodeId)
+    : graph.nodes.find((n) => n.id === nodeId);
+  const p = node?.outputs.find((o) => o.id === portId);
   return p ? resolveSignal(p).fanout : DEFAULT_SIGNAL.fanout;
 }
 
