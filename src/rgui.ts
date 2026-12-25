@@ -113,6 +113,19 @@ export interface RguiOptions {
   view?: ViewTransform;
   /** called after each rendered frame */
   onFrame?: (view: ViewTransform, rg: RenderGraph | null) => void;
+  /**
+   * repaint when the pointer merely hovers (no button, no drag). Nothing rgui
+   * draws follows the hover position, so by default a hover repaints only
+   * while something on screen can still change: right after another frame,
+   * while the field arrows ease back, or when host code takes part in every
+   * frame (`onFrame`, `layers`, `summarize`, live node hooks, measured
+   * overlays).
+   * - true: every hover move repaints — for hosts that mutate the graph in
+   *   place and never call invalidate()
+   * - false: host code does not count — for hosts that always call
+   *   invalidate() when their live data changes
+   */
+  hoverRepaint?: boolean;
 
   // --- interaction callbacks (for host-app state sync, e.g. otoji rooms) ---
 
@@ -866,7 +879,41 @@ export function createRgui(
 
   let raf = 0;
   let destroyed = false;
+  // A frame reads some state its predecessor left behind (the grid field bends
+  // toward the PREVIOUS frame's off-screen indicators, zoom-out merges carry
+  // over from it), so the picture settles two frames after the last change.
+  const SETTLE_FRAMES = 2;
+  let settleFrames = SETTLE_FRAMES;
   function invalidate() {
+    settleFrames = SETTLE_FRAMES;
+    scheduleFrame();
+  }
+
+  /** host code that runs inside a frame may paint something new each time */
+  const hostPaintsFrames = () =>
+    !!options.onFrame ||
+    !!options.layers?.length ||
+    !!options.summarize ||
+    graph.nodes.some(
+      (n) =>
+        n.draw ||
+        n.body ||
+        n.busy || // pulses with time
+        typeof n.remote === "function" ||
+        typeof n.shared === "function" ||
+        n.overlay?.scale === "fit", // re-measured per frame
+    );
+
+  /** a pointer move without a drag: repaint only if the picture can change */
+  function hoverFrame() {
+    if (raf) return; // this frame is coming anyway
+    const settling = settleFrames > 0 || zArrow < 1;
+    if (settleFrames > 0) settleFrames--;
+    if (settling || (options.hoverRepaint ?? hostPaintsFrames())) scheduleFrame();
+    else updateDebug(); // the readout still follows the pointer
+  }
+
+  function scheduleFrame() {
     if (raf || destroyed) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
@@ -900,12 +947,21 @@ export function createRgui(
 
   let lastDebugHtml = "";
   let lastDebugTs = 0;
+  let debugTimer: ReturnType<typeof setTimeout> | null = null;
   function updateDebug() {
     if (!debugEl) return;
     // DOM writes are the expensive part — throttle to 10 Hz and skip
     // unchanged content
     const now = performance.now();
-    if (now - lastDebugTs < 100) return;
+    const wait = 100 - (now - lastDebugTs);
+    if (wait > 0) {
+      // trailing write: the last coordinates of a burst must not go stale
+      debugTimer ??= setTimeout(() => {
+        debugTimer = null;
+        updateDebug();
+      }, wait);
+      return;
+    }
     lastDebugTs = now;
     const [major, minor] = gridLevels(view.k, rule.minGridPx, rule.radix);
     const w = canvas.clientWidth;
@@ -1959,8 +2015,8 @@ export function createRgui(
         }
         if (changed) drag.moved = true;
       }
-    }
-    invalidate();
+      invalidate();
+    } else hoverFrame();
   };
 
   /** set when a right-button marquee actually moved (suppresses the menu) */
@@ -3072,6 +3128,7 @@ export function createRgui(
       if (navRaf) cancelAnimationFrame(navRaf);
       helpEl?.remove();
       if (raf) cancelAnimationFrame(raf);
+      if (debugTimer !== null) clearTimeout(debugTimer);
       ro.disconnect();
       sel.on(".zoom", null);
       canvas.removeEventListener("pointerdown", onPointerDown);

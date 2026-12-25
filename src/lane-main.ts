@@ -512,6 +512,8 @@ const lane = createLane(canvas, {
       : 0,
   onFrame: scheduleHash,
 });
+// a taller bar moves safeTop without the canvas resizing — nothing else redraws
+if (barEl) new ResizeObserver(() => lane.invalidate()).observe(barEl, { box: "border-box" });
 if (restored.scrollY != null || restored.zoomY != null) {
   lane.setView({
     scrollY: restored.scrollY ?? undefined,

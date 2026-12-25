@@ -7,7 +7,6 @@
       "dependencies": {
         "d3-selection": "^3.0.0",
         "d3-zoom": "^3.0.0",
-        "three": "^0.185.1",
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "^20.10.6",
@@ -17,6 +16,7 @@
         "@types/three": "^0.185.1",
         "@typescript/native-preview": "^7.0.0-dev.20260707.2",
         "@webgpu/types": "^0.1.71",
+        "three": "^0.185.1",
         "vite": "^8.1.3",
       },
     },
