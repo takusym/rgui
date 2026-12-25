@@ -328,7 +328,9 @@ is framework-agnostic pure functions and plain data.
   `setView`, `setRotation3`, `setSelection`, `setPanels`, `setNodeOverlay`, `resizeNode`,
   `setTheme`, e2e accessors `portScreenPos`/`edgeMidScreen`), options (`rule`, `summarize`,
   `panels`, `snapConnect`, `input: "figma" | "classic"`, `keyboard`, `keyboardSpeed`,
-  `renderer: "auto" | "canvas2d" | "webgpu"`, `maxDpr`, `background`, `theme`)
+  `renderer: "auto" | "canvas2d" | "webgpu"`, `maxDpr`, `background`, `theme`,
+  `hoverRepaint` — hover moves repaint only while something can still change; `true` repaints
+  on every move, for hosts that mutate the graph without calling `invalidate()`)
 - **Grid math** (`core/grid`): `readableStep`, `gridLevels`, `finerStep`, `gridRange`,
   `snap`, `snapSizeRadix`, `sizeLayerStep`, `worldToScreen`, `screenToWorld`
 - **Rules** (`core/rule`): `DEFAULT_RULE`, `resolveRule`, type `RgRule`

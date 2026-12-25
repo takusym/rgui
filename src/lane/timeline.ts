@@ -514,6 +514,13 @@ function fmtInstant(tMs: number, span: number): string {
   return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}.${String(d.getUTCMilliseconds()).padStart(3, "0")}`;
 }
 
+/** how long (ms) a fmtInstant label of this resolution stays the same */
+function instantStepMs(span: number): number {
+  if (span >= DAY) return 864e5; // years turn over at a day boundary too
+  if (span >= 10 * SEC) return 6e4;
+  return span >= SEC / 10 ? 1e3 : 1;
+}
+
 /** a coarse duration for distances/off-screen indicators */
 function fmtDur(y: number): string {
   y = Math.abs(y);
@@ -677,6 +684,13 @@ export interface TimelineDataset {
   statics: Ev[];
   /** live-now marker in this dataset's fixed y-origin and temporal frame */
   now?: (realNowMs: number) => { y: number; tMs: number };
+  /**
+   * longest wait between redraws (ms, default 30000) while the now marker is on
+   * screen and nothing else changes. The marker redraws by itself whenever it
+   * moves or its label changes; lower this only when something else in the
+   * dataset (e.g. a `fetch` hook that polls) needs a steady frame rate.
+   */
+  nowRefreshMs?: number;
   eras?: Era[];
   cycles?: Cycle[];
   /** oldest years-before-present the axis reaches (default: Big Bang) */
@@ -861,8 +875,9 @@ export function createTimelineSource(
   }
   // fetch once per key (dedup + attempted-marker so failures don't re-spam);
   // a small concurrency cap keeps us polite to the open endpoints — blocked
-  // fetches simply retry on a later frame via maybeFetch
+  // fetches retry via maybeFetch on the frame requested when a slot frees up
   const MAX_LAZY_INFLIGHT = 4;
+  let lazyBlocked = false;
   function lazyFetch(
     key: string,
     url: string,
@@ -870,7 +885,10 @@ export function createTimelineSource(
     init?: RequestInit,
   ) {
     if (fetchedKeys.has(key) || inflightKeys.has(key)) return;
-    if (inflightKeys.size >= MAX_LAZY_INFLIGHT) return;
+    if (inflightKeys.size >= MAX_LAZY_INFLIGHT) {
+      lazyBlocked = true;
+      return;
+    }
     fetchedKeys.add(key);
     inflightKeys.add(key);
     fetch(url, init)
@@ -879,7 +897,14 @@ export function createTimelineSource(
         if (data) ingest(mapFn(data));
       })
       .catch(() => {})
-      .finally(() => inflightKeys.delete(key));
+      .finally(() => {
+        inflightKeys.delete(key);
+        // an empty or failed response ingests nothing, hence asks for no frame:
+        // without this one the blocked requests would wait for user input
+        if (!lazyBlocked) return;
+        lazyBlocked = false;
+        onUpdate();
+      });
   }
   const iso = (yBP: number) =>
     new Date((PRESENT_EPOCH - yBP * SPY) * 1000).toISOString();
@@ -1098,8 +1123,7 @@ export function createTimelineSource(
     logAxis
       ? -Math.sign(yBP) * Math.log10(1 + Math.abs(yBP) / LIN)
       : -yBP;
-  const liveNow = () => {
-    const realNowMs = Date.now();
+  const liveNow = (realNowMs = Date.now()) => {
     const marker = ds?.now?.(realNowMs) ?? {
       y: (PRESENT_EPOCH - realNowMs / 1000) / SPY,
       tMs: realNowMs,
@@ -1183,6 +1207,8 @@ export function createTimelineSource(
     const H = view.height;
     const topW = screenToWorldY(view, 0);
     const botW = screenToWorldY(view, H);
+    remCache = 0;
+    cancelNowRefresh();
     foldLabelRects = []; // repopulated by whichever event path draws labels
     drawnGlyphs.clear(); // repopulated with this frame's ACTUAL glyph pixels
     drawnRects = []; // span-rail bars, likewise
@@ -1372,26 +1398,73 @@ export function createTimelineSource(
     x0: number,
     W: number,
   ) {
+    const look = (marker: NowMarker) => {
+      const sy = worldToScreenY(view, worldOf(marker.y));
+      const span = spanPerLabel(view, sy);
+      return {
+        x: 0,
+        y: sy,
+        label: `now · ${fmtInstant(marker.tMs, span)}`,
+        labelMs: instantStepMs(span),
+      };
+    };
     const marker = liveNow();
-    const sy = worldToScreenY(view, worldOf(marker.y));
+    const { y: sy, label } = look(marker);
     if (sy < -2 || sy > view.height + 2) return;
     drawLiveNowStroke(ctx, theme, x0, sy + 0.5, W, sy + 0.5);
+    scheduleNowRefresh(marker, look);
     ctx.font = "10px ui-monospace, Menlo, monospace";
     ctx.fillStyle = theme.accent;
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
     // left rail, where the legends used to sit — and at the resolution the
     // viewport actually shows: a year is a lie once a row is a minute wide
-    ctx.fillText(`now · ${fmtInstant(marker.tMs, spanPerLabel(view, sy))}`, 6, sy - 2);
+    ctx.fillText(label, 6, sy - 2);
   }
 
-  let nowFlowTimer: ReturnType<typeof setTimeout> | null = null;
-  function requestNowFlow() {
-    if (nowFlowTimer !== null) return;
-    nowFlowTimer = setTimeout(() => {
-      nowFlowTimer = null;
+  // The now marker only needs a new frame once it LOOKS different: it moved
+  // half a pixel, or its label ticked over. Every draw re-arms the timer, so a
+  // zoom picks up its own cadence at once.
+  type NowMarker = { y: number; tMs: number };
+  type NowLook = { x: number; y: number; label?: string; labelMs?: number };
+  const NOW_MIN_MS = 33;
+  // setTimeout fires at once above 2^31-1 ms, so `Infinity` must not reach it
+  const NOW_MAX_MS = Math.min(Math.max(NOW_MIN_MS, ds?.nowRefreshMs ?? 30_000), 2 ** 31 - 1);
+  const NOW_STEP_PX = 0.5;
+  let nowTimer: ReturnType<typeof setTimeout> | null = null;
+  function cancelNowRefresh() {
+    if (nowTimer !== null) clearTimeout(nowTimer);
+    nowTimer = null;
+  }
+  function scheduleNowRefresh(drawn: NowMarker, look: (m: NowMarker) => NowLook) {
+    const PROBE_MS = 1000;
+    const real = Date.now();
+    const shown = look(drawn);
+    const dist = (a: NowLook) => Math.hypot(a.x - shown.x, a.y - shown.y);
+    const ahead = liveNow(real + PROBE_MS);
+    // a `now` hook may follow host state instead of the clock it is handed —
+    // that cannot be predicted, so look again soon, but redraw only on a change
+    const predictable = Math.abs(ahead.tMs - liveNow(real).tMs - PROBE_MS) < 1;
+    let wait = NOW_MIN_MS;
+    if (predictable) {
+      const step = shown.labelMs ?? Infinity;
+      const tick = step === Infinity ? step : step - (((drawn.tMs % step) + step) % step) + 1;
+      wait = Math.min((NOW_STEP_PX / dist(look(ahead))) * PROBE_MS, tick, NOW_MAX_MS);
+      if (!(wait > NOW_MIN_MS)) wait = NOW_MIN_MS; // NaN → the old steady cadence
+    }
+    const due = real + NOW_MAX_MS;
+    const tickNow = () => {
+      nowTimer = null;
+      if (!predictable && Date.now() < due) {
+        const cur = look(liveNow());
+        if (dist(cur) < NOW_STEP_PX && cur.label === shown.label) {
+          nowTimer = setTimeout(tickNow, NOW_MIN_MS);
+          return;
+        }
+      }
       onUpdate();
-    }, 33);
+    };
+    nowTimer = setTimeout(tickNow, wait);
   }
 
   function drawLiveNowStroke(
@@ -1409,7 +1482,6 @@ export function createTimelineSource(
     ctx.lineTo(x1, y1);
     ctx.stroke();
     ctx.lineWidth = 1;
-    requestNowFlow();
   }
 
   /** the fold GRID inside a folding track: vertical phase-slot columns (with
@@ -1459,9 +1531,18 @@ export function createTimelineSource(
       const list = byCat.get(cat) ?? [];
       const centerRow = fv.projector.project(tCenter)!.rowIndex;
       const vis = visibleRowRange(lf, view, H, centerRow); // projected endpoints
+      // only cells of visible rows are ever painted or looked up, so an event
+      // that sits outside them can skip the projection. One with a precision
+      // is exempt: its window may reach the view when its instant does not.
+      // Unbounded rows compare as NaN and skip nothing.
+      const seenA = foldRowStartMs(lf, vis.r0 - 1);
+      const seenB = foldRowStartMs(lf, vis.r1 + 2);
+      const seen0 = Math.min(seenA, seenB);
+      const seen1 = Math.max(seenA, seenB);
       for (const e of list) {
         const t2 = tMsOfEv(e);
         if (t2 == null) continue;
+        if (!e.precision && (t2 < seen0 || t2 >= seen1)) continue;
         const pe = fv.projector.project(t2);
         if (!pe) continue;
         // classify at the event's OWN resolved level — the single source of
@@ -2670,10 +2751,14 @@ export function createTimelineSource(
   // lanes (deep time), wrong for a full-page single-track calendar, so
   // datasets may override (Infinity = edge to edge)
   const TRACK_FOLD_MAX_CONTENT_REM = ds?.foldMaxContentRem ?? 45;
+  // read once per draw / hit-test: every event asks for it, and each read is a
+  // getComputedStyle. Every public entry point resets it, so it never goes stale.
+  let remCache = 0;
   const remPx = () =>
-    typeof document !== "undefined"
-      ? parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
-      : 16;
+    (remCache ||=
+      typeof document !== "undefined"
+        ? parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
+        : 16);
   const LADDER_FINE_FIRST = ["hour", "day", "week", "month", "year", "decade", "century", "millennium"] as const;
 
   // shared geometry for gridAt/spanRects: the folded track under sx (or the
@@ -2683,6 +2768,7 @@ export function createTimelineSource(
     sx: number | null,
   ): { cx0: number; contentW: number; rem: number } | null {
     if (fold !== "none" || !trackFold) return null;
+    remCache = 0;
     const rem = remPx();
     const tracks = activeTracks(view);
     const tr =
@@ -2788,6 +2874,8 @@ export function createTimelineSource(
 
   function drawFolded(ctx: CanvasRenderingContext2D, view: LaneView, env: LaneEnv) {
     const { theme } = env;
+    remCache = 0;
+    cancelNowRefresh();
     const W = view.width;
     const H = view.height;
     const usableW = Math.max(40, W - FOLD_X0 - 8);
@@ -2836,11 +2924,16 @@ export function createTimelineSource(
     }
 
     // "now" marker: a tick at today's phase in the current row
-    const nowP = fv.projector.project(liveNow().tMs);
+    const now = liveNow();
+    const nowP = fv.projector.project(now.tMs);
     if (nowP && nowP.rowIndex >= yearTop && nowP.rowIndex <= yearBot) {
       const x = phaseX(nowP.phase0);
       const y0 = rowTopY(nowP.rowIndex);
       drawLiveNowStroke(ctx, theme, x, y0 + 1, x, y0 + rowH - 1);
+      scheduleNowRefresh(now, (m) => {
+        const p = fv.projector.project(m.tMs);
+        return p ? { x: phaseX(p.phase0), y: rowTopY(p.rowIndex) } : { x: NaN, y: NaN };
+      });
     }
 
     // events — LOD ladder by row height: dots → micro-lane dots → labels;
@@ -3061,6 +3154,7 @@ export function createTimelineSource(
       return out;
     },
     eventAt(sx, sy, view) {
+      remCache = 0;
       // a visible label is a hover target for its event (either mode)
       for (const l of foldLabelRects) {
         if (sx >= l.x0 && sx <= l.x1 && Math.abs(sy - l.y) <= 7) {

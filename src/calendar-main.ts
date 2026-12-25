@@ -257,6 +257,8 @@ const lane = createLane(canvas, {
   },
 });
 source.setOnUpdate(() => lane.invalidate());
+// a taller bar moves safeTop without the canvas resizing — nothing else redraws
+new ResizeObserver(() => lane.invalidate()).observe(barEl, { box: "border-box" });
 
 // real time under a screen point — X-Y aware: in the folded grid the row
 // comes from Y and the time-of-day from X (gridAt.t); the continuous axis
@@ -499,6 +501,9 @@ function updateGhost() {
     ghostEl.style.display = "none";
     return;
   }
+  // keep the create-time line fresh while resizing
+  if (createSheet.style.display === "flex")
+    createTime.textContent = `${fmt.format(b.a)} → ${fmt.format(b.b)}`;
   const rect = canvas.getBoundingClientRect();
   const rects = source.spanRects(
     toShifted(b.a),
@@ -800,15 +805,6 @@ function saveDraft() {
   dropPlaceholder();
   rebuild();
 }
-
-// keep the create-time line fresh while resizing
-const createTimeSync = () => {
-  const b = phBounds();
-  if (b && createSheet.style.display === "flex")
-    createTime.textContent = `${fmt.format(b.a)} → ${fmt.format(b.b)}`;
-  requestAnimationFrame(createTimeSync);
-};
-requestAnimationFrame(createTimeSync);
 
 // ＋ button: placeholder at the viewport center (discoverability path)
 document.querySelector<HTMLButtonElement>("#newBtn")?.addEventListener("click", () => {
