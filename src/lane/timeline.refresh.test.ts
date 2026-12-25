@@ -168,6 +168,16 @@ describe("now marker refresh", () => {
     expect(n).toBeGreaterThanOrEqual(99);
   });
 
+  test("nowRefreshMs: Infinity never asks for a longer wait than setTimeout can hold", () => {
+    const h = boot(dataset({ nowRefreshMs: Infinity }), 1000 * YEAR_MS);
+    h.src.setFold("millennium");
+    h.view.zoomY = 0.05;
+    h.view.scrollY = h.src.worldForTMs(clock) - 5;
+    h.draw();
+    expect(timers.length).toBeGreaterThan(0);
+    for (const t of timers) expect(t.at - clock).toBeLessThan(2 ** 31);
+  });
+
   test("the global fold's tick follows the same rule", () => {
     const h = boot(dataset(), 30 * DAY);
     h.src.setFold("day");

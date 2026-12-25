@@ -1428,7 +1428,8 @@ export function createTimelineSource(
   type NowMarker = { y: number; tMs: number };
   type NowLook = { x: number; y: number; label?: string; labelMs?: number };
   const NOW_MIN_MS = 33;
-  const NOW_MAX_MS = Math.max(NOW_MIN_MS, ds?.nowRefreshMs ?? 30_000);
+  // setTimeout fires at once above 2^31-1 ms, so `Infinity` must not reach it
+  const NOW_MAX_MS = Math.min(Math.max(NOW_MIN_MS, ds?.nowRefreshMs ?? 30_000), 2 ** 31 - 1);
   const NOW_STEP_PX = 0.5;
   let nowTimer: ReturnType<typeof setTimeout> | null = null;
   function cancelNowRefresh() {
